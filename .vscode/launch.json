@@ -1,0 +1,15 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "broring",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/broring",
+            "args": ["eth0"],
+            "cwd": "${workspaceFolder}",
+            "MIMode": "lldb",
+            "preLaunchTask": "build"
+        }
+    ]
+}
