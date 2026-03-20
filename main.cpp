@@ -15,7 +15,7 @@
 #include <bpf/bpf.h>
 
 // UMEM configuration
-constexpr u32 UMEM_FRAME_SIZE       = 4096;
+constexpr u32 UMEM_FRAME_SIZE       = 2048;
 constexpr u32 UMEM_NUM_FRAMES       = 4096;
 constexpr u32 UMEM_SIZE             = UMEM_FRAME_SIZE * UMEM_NUM_FRAMES;
 
@@ -56,7 +56,7 @@ struct xdp_ring
 };
 
 template<typename T>
-u32 XdpDrainRing( xdp_ring<T>* r, T* out, u32 max )
+u32 XdpRingDrainN( xdp_ring<T>* r, T* out, u32 max )
 {
     u32 prod = __atomic_load_n( r->producer, __ATOMIC_ACQUIRE );
     u32 cons = *( r->consumer );
@@ -71,7 +71,7 @@ u32 XdpDrainRing( xdp_ring<T>* r, T* out, u32 max )
 }
 
 template<typename T>
-void XdpProduceRing( xdp_ring<T>* r, T* in, u32 entryCount )
+void XdpRingProduceN( xdp_ring<T>* r, T* in, u32 entryCount )
 {
     u32 prod = *( r->producer );
     for( u32 ei = 0; ei < entryCount; ei++ )
@@ -88,7 +88,7 @@ struct xdp_umem_socket
     xdp_ring<xdp_desc>  txRing;   
     xdp_ring<u64>       fillRing; 
     xdp_ring<u64>       compRing;
-    void*               umemBuffer; 
+    u8*                 umemBuffer; 
     i32                 socketFileDesc;
     u32                 rxNumPackets;
 };
@@ -150,12 +150,12 @@ static xdp_umem_socket CreateAfXdpSocket( virtual_arena* pVrtArena, const char* 
         .entries  = ( u64* )( ( u8* ) fillMap + offsets.fr.desc ),
         .size     = FILL_RING_SIZE,
     };
-    // pre-populate fill ring with frame offsets
-    for ( u32 i = 0; i < FILL_RING_SIZE; i++ )
+    constexpr u64 FILL_INIT_FRAME_COUNT = UMEM_NUM_FRAMES / 2;
+    for( u64 ei = 0; ei < FILL_INIT_FRAME_COUNT; ei++ )
     {
-        fillRing.entries[ i ] = ( u64 ) i * UMEM_FRAME_SIZE;
+        fillRing.entries[ ei ] =  ei * UMEM_FRAME_SIZE;
     }
-    *fillRing.producer = FILL_RING_SIZE;
+    *fillRing.producer = FILL_INIT_FRAME_COUNT;
 
     // COMPLETION (kernel produces, we consume)
     xdp_ring<u64> compRing = {
@@ -181,6 +181,9 @@ static xdp_umem_socket CreateAfXdpSocket( virtual_arena* pVrtArena, const char* 
         .size     = TX_RING_SIZE,
     };
 
+    // assert interface exists
+    HT_ASSERT( if_nametoindex( ifname ) );
+
     LoadAndAttachXdpProgram( ifname, socketFileDesc, queueId );
 
     sockaddr_xdp sxdp = {
@@ -195,11 +198,55 @@ static xdp_umem_socket CreateAfXdpSocket( virtual_arena* pVrtArena, const char* 
         .txRing          = txRing,
         .fillRing        = fillRing,
         .compRing        = compRing,
-        .umemBuffer      = umemBuffer,
+        .umemBuffer      = ( u8* ) umemBuffer,
         .socketFileDesc  = socketFileDesc,
         .rxNumPackets    = 0,
     };
 }
+
+struct umem_addr_stack
+{
+    u64*    addrs;
+    u32     sp;
+    u32     size;
+};
+
+void UmemAddrStackPush( umem_addr_stack* s, u64 addr )
+{
+    HT_ASSERT( s->sp < s->size );
+    s->addrs[ s->sp ] = addr;
+    s->sp++;
+}
+
+u64 UmemAddrStackPop( umem_addr_stack* s )
+{
+    HT_ASSERT( s->sp > 0 );
+    s->sp--;
+    return s->addrs[ s->sp ];
+}
+
+struct __attribute__(( packed )) eth_hdr
+{
+    u8  dstMac[ 6 ];
+    u8  srcMac[ 6 ];
+    u16 etherType;
+};
+
+struct __attribute__(( packed )) ip_hdr
+{
+    u8  versionIhl;
+    u8  dscp;
+    u16 totalLen;
+    u16 id;
+    u16 flagsFrag;
+    u8  ttl;
+    u8  protocol;
+    u16 checksum;
+    u32 srcIp;
+    u32 dstIp;
+};
+
+constexpr u32 BATCH_SIZE = 32;
 
 int main( int argc, char *argv[] )
 {
@@ -215,13 +262,50 @@ int main( int argc, char *argv[] )
 
     printf( "AF_XDP socket created on %s, entering receive loop\n", ifname );
 
-    for( ;; )
+    umem_addr_stack umemAddrStack = {
+        .addrs  = ArenaNewArray<u64>( virtMem, UMEM_NUM_FRAMES ),
+        .sp     = 0,
+        .size   = UMEM_NUM_FRAMES
+    };
+    for( u64 fi = UMEM_NUM_FRAMES / 2; fi < UMEM_NUM_FRAMES; fi++ )
     {
-        // Wait for packets using poll
-        pollfd fds = { .fd = umemSkt.socketFileDesc, .events = POLLIN };
+        UmemAddrStackPush( &umemAddrStack, fi * UMEM_FRAME_SIZE );
+    }
 
-        poll( &fds, 1, 1000 );
-       
+    i64 pendingTx = 0;
+    for( ;; )
+    {   
+        if( pendingTx > 0 )
+        {
+            u64 frameAddrs[ BATCH_SIZE ]; 
+            u32 compFramesCount = XdpRingDrainN( &umemSkt.compRing, frameAddrs, BATCH_SIZE );
+            if( compFramesCount > 0 )
+            {
+                XdpRingProduceN( &umemSkt.fillRing, std::data( frameAddrs ), compFramesCount );
+                pendingTx -= compFramesCount;
+            }
+        }
+        
+        xdp_desc descs[ BATCH_SIZE ]; 
+        u32 receivedCount  = XdpRingDrainN( &umemSkt.rxRing, std::data( descs ), BATCH_SIZE );
+        if( 0 == receivedCount  ) continue;
+
+        for( u32 rxi = 0; rxi < receivedCount; rxi++ )
+        {
+            u64 frameAddr = descs[ rxi ].addr;
+            u8* pkt = umemSkt.umemBuffer + frameAddr;
+            eth_hdr* eth = ( eth_hdr* ) pkt;
+            u8 tmpMacAddr[ 6 ];
+            memcpy( tmpMacAddr, eth->dstMac, 6 );
+            memcpy( eth->dstMac, eth->srcMac, 6 );
+            memcpy( eth->srcMac, tmpMacAddr, 6 );
+            //process(pkt, rx_batch[i].len);
+            //UmemAddrStackPush( &umemAddrStack, frameAddr );
+        }
+        XdpRingProduceN( &umemSkt.txRing, std::data( descs ), receivedCount  );
+        pendingTx += receivedCount ;
+
+        sendto( umemSkt.socketFileDesc, NULL, 0, MSG_DONTWAIT, NULL, 0 );
     }
 
     return 0;
