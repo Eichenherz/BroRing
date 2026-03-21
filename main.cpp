@@ -2,6 +2,7 @@
 #include "HtLib/ht_core_types.h"
 #include "HtLib/ht_error.h"
 #include "HtLib/ht_mem_arena.h"
+#include "HtLib/Linux/linux_err.h"
 
 #include <poll.h>
 #include <net/if.h>
@@ -13,6 +14,7 @@
 
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
+#include "af_xdp_kern.skel.h"
 
 // UMEM configuration
 constexpr u32 UMEM_FRAME_SIZE       = 2048;
@@ -25,25 +27,18 @@ constexpr u32 TX_RING_SIZE          = 2048;
 constexpr u32 FILL_RING_SIZE        = 4096;
 constexpr u32 COMP_RING_SIZE        = 4096;
 
-constexpr char XDP_PROGRAM_NAME[]   = "build/af_xdp_kern.o";
-
 // NOTE: would redirect ker to our af_xdp
 static void LoadAndAttachXdpProgram( const char* ifname, i32 xskFd, u32 queueId )
 {
-    bpf_object* obj = bpf_object__open_file( XDP_PROGRAM_NAME, 0 );
-    HT_ASSERT( obj );
+    af_xdp_kern* skel = af_xdp_kern__open_and_load();
+    HT_ASSERT( skel );
 
-    HT_ASSERT( !bpf_object__load( obj ) );
-
-    bpf_program* prog = bpf_object__find_program_by_name( obj, "xdp_redirect_xsk" );
-    i32 progFd = bpf_program__fd( prog );
-
+    i32 progFd = bpf_program__fd( skel->progs.xdp_redirect_xsk );
     HT_ASSERT( !bpf_xdp_attach( if_nametoindex( ifname ), progFd, XDP_FLAGS_UPDATE_IF_NOEXIST, 0 ) );
 
-    bpf_map* map = bpf_object__find_map_by_name( obj, "xsks_map" );
     u32 key = queueId;
     u32 val = xskFd;
-    HT_ASSERT( !bpf_map_update_elem( bpf_map__fd( map ), &key, &val, 0 ) );
+    HT_ASSERT( !bpf_map_update_elem( bpf_map__fd( skel->maps.xsks_map ), &key, &val, 0 ) );
 }
 
 template<typename T>
@@ -96,7 +91,7 @@ struct xdp_umem_socket
 static xdp_umem_socket CreateAfXdpSocket( virtual_arena* pVrtArena, const char* ifname, u32 queueId )
 {
     i32 socketFileDesc = socket( AF_XDP, SOCK_RAW, 0 );
-    HT_ASSERT( socketFileDesc >= 0 );
+    LINUX_CHECK( socketFileDesc );
 
     void* umemBuffer = pVrtArena->Alloc( UMEM_SIZE, getpagesize() );
     HT_ASSERT( umemBuffer );
@@ -107,20 +102,20 @@ static xdp_umem_socket CreateAfXdpSocket( virtual_arena* pVrtArena, const char* 
         .chunk_size = UMEM_FRAME_SIZE,
         .headroom   = 0,
     };
-    HT_ASSERT( !setsockopt( socketFileDesc, SOL_XDP, XDP_UMEM_REG, &reg, sizeof( reg ) ) );
+    LINUX_CHECK( setsockopt( socketFileDesc, SOL_XDP, XDP_UMEM_REG, &reg, sizeof( reg ) ) );
 
     // set ring sizes
-    HT_ASSERT( !setsockopt( socketFileDesc, SOL_XDP, XDP_UMEM_FILL_RING, 
+    LINUX_CHECK( setsockopt( socketFileDesc, SOL_XDP, XDP_UMEM_FILL_RING, 
         &FILL_RING_SIZE, sizeof( u32 ) ) );
-    HT_ASSERT( !setsockopt( socketFileDesc, SOL_XDP, XDP_UMEM_COMPLETION_RING, 
+    LINUX_CHECK( setsockopt( socketFileDesc, SOL_XDP, XDP_UMEM_COMPLETION_RING, 
         &COMP_RING_SIZE, sizeof( u32 ) ) );
-    HT_ASSERT( !setsockopt( socketFileDesc, SOL_XDP, XDP_RX_RING, &RX_RING_SIZE, sizeof( u32 ) ) );
-    HT_ASSERT( !setsockopt( socketFileDesc, SOL_XDP, XDP_TX_RING, &TX_RING_SIZE, sizeof( u32 ) ) );
+    LINUX_CHECK( setsockopt( socketFileDesc, SOL_XDP, XDP_RX_RING, &RX_RING_SIZE, sizeof( u32 ) ) );
+    LINUX_CHECK( setsockopt( socketFileDesc, SOL_XDP, XDP_TX_RING, &TX_RING_SIZE, sizeof( u32 ) ) );
 
     // get ring layout from kernel
     xdp_mmap_offsets offsets;
     socklen_t optlen = sizeof( offsets );
-    HT_ASSERT( !getsockopt( socketFileDesc, SOL_XDP, XDP_MMAP_OFFSETS, &offsets, &optlen ) );
+    LINUX_CHECK( getsockopt( socketFileDesc, SOL_XDP, XDP_MMAP_OFFSETS, &offsets, &optlen ) );
     
     // FILL and COMP descriptors are u64 (just UMEM offsets)
     u64 fillMapSize = offsets.fr.desc + FILL_RING_SIZE * sizeof( u64 );
@@ -191,7 +186,7 @@ static xdp_umem_socket CreateAfXdpSocket( virtual_arena* pVrtArena, const char* 
         .sxdp_ifindex   = if_nametoindex( ifname ),
         .sxdp_queue_id  = queueId,
     };
-    HT_ASSERT( !bind( socketFileDesc, ( sockaddr* ) &sxdp, sizeof( sxdp ) ) );
+    LINUX_CHECK( bind( socketFileDesc, ( sockaddr* ) &sxdp, sizeof( sxdp ) ) );
 
     return {
         .rxRing          = rxRing,
@@ -250,6 +245,11 @@ constexpr u32 BATCH_SIZE = 32;
 
 int main( int argc, char *argv[] )
 {
+#ifdef DEBUG
+    volatile bool waitForDebugger = true;
+    while( waitForDebugger ) {}
+#endif
+
     virtual_arena virtMem = { 1 * GB };
     if( argc < 2 ) 
     {
