@@ -34,7 +34,7 @@ static void LoadAndAttachXdpProgram( const char* ifname, i32 xskFd, u32 queueId 
     HT_ASSERT( skel );
 
     i32 progFd = bpf_program__fd( skel->progs.xdp_redirect_xsk );
-    HT_ASSERT( !bpf_xdp_attach( if_nametoindex( ifname ), progFd, XDP_FLAGS_UPDATE_IF_NOEXIST, 0 ) );
+    HT_ASSERT( !bpf_xdp_attach( if_nametoindex( ifname ), progFd, 0, 0 ) );
 
     u32 key = queueId;
     u32 val = xskFd;
@@ -241,6 +241,40 @@ struct __attribute__(( packed )) ip_hdr
     u32 dstIp;
 };
 
+struct __attribute__(( packed )) icmp_hdr
+{
+    u8  type;
+    u8  code;
+    u16 checksum;
+    u16 id;
+    u16 seq;
+};
+
+void PongReplyInplace( u8* rawFrame )
+{
+	eth_hdr* eth = ( eth_hdr* ) rawFrame;
+	ip_hdr*  ip  = ( ip_hdr* )( rawFrame + sizeof( eth_hdr ) );
+
+	u8 tmpMacAddr[ 6 ];
+    memcpy( tmpMacAddr, eth->dstMac, 6 );
+    memcpy( eth->dstMac, eth->srcMac, 6 );
+    memcpy( eth->srcMac, tmpMacAddr, 6 );
+
+	u32 tmpIp  = ip->srcIp;
+	ip->srcIp  = ip->dstIp;
+	ip->dstIp  = tmpIp;
+
+	// IHL is lower nibble of versionIhl, in 4-byte units
+	u32 ipHdrLen = ( ip->versionIhl & 0x0F ) * 4;
+
+	constexpr u8 ICMP = 0x01;
+	if( ICMP == ip->protocol )
+	{
+    	icmp_hdr* icmp = ( icmp_hdr* ) ( ( u8* ) ip + ipHdrLen );
+		icmp->type = 0; // echo reply
+	}
+}
+
 constexpr u32 BATCH_SIZE = 32;
 
 int main( int argc, char *argv[] )
@@ -294,11 +328,8 @@ int main( int argc, char *argv[] )
         {
             u64 frameAddr = descs[ rxi ].addr;
             u8* pkt = umemSkt.umemBuffer + frameAddr;
-            eth_hdr* eth = ( eth_hdr* ) pkt;
-            u8 tmpMacAddr[ 6 ];
-            memcpy( tmpMacAddr, eth->dstMac, 6 );
-            memcpy( eth->dstMac, eth->srcMac, 6 );
-            memcpy( eth->srcMac, tmpMacAddr, 6 );
+            PongReplyInplace( pkt );
+
             //process(pkt, rx_batch[i].len);
             //UmemAddrStackPush( &umemAddrStack, frameAddr );
         }
